@@ -25,7 +25,7 @@ API_URL = os.environ.get("SPINDLE_E2E_API_URL", "http://127.0.0.1:8000")
 MOCK_URL = os.environ.get("SPINDLE_E2E_MOCK_URL", "http://127.0.0.1:9000")
 REDIS_URL = os.environ.get("SPINDLE_E2E_REDIS_URL", "redis://127.0.0.1:6379/0")
 USER = os.environ.get("SPINDLE_E2E_USER", "admin")
-PASSWORD = os.environ.get("SPINDLE_E2E_PASSWORD", "spindle-dev-only")
+PASSWORD = os.environ.get("SPINDLE_E2E_PASSWORD", "change-me")
 BURST_COUNT = int(os.environ.get("SPINDLE_E2E_BURST", "25"))
 
 

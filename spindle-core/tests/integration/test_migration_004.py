@@ -18,7 +18,7 @@ from alembic.script import ScriptDirectory
 def _get_pg_env() -> dict[str, str]:
     return {
         "user": os.environ.get("POSTGRES_USER", "spindle"),
-        "password": os.environ.get("POSTGRES_PASSWORD", "spindle-dev-only"),
+        "password": os.environ.get("POSTGRES_PASSWORD", "change-me"),
         "host": os.environ.get("POSTGRES_HOST", "127.0.0.1"),
         "port": os.environ.get("POSTGRES_PORT", "5433"),
         "maint_db": os.environ.get("POSTGRES_DB", "spindle"),

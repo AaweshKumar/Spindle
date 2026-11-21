@@ -15,7 +15,7 @@ pytestmark = pytest.mark.e2e
 API_URL = os.environ.get("SPINDLE_E2E_API_URL", "http://127.0.0.1:8000")
 MOCK_URL = os.environ.get("SPINDLE_E2E_MOCK_URL", "http://127.0.0.1:9000")
 USER = os.environ.get("SPINDLE_E2E_USER", "admin")
-PASSWORD = os.environ.get("SPINDLE_E2E_PASSWORD", "spindle-dev-only")
+PASSWORD = os.environ.get("SPINDLE_E2E_PASSWORD", "change-me")
 
 
 def http_request(
