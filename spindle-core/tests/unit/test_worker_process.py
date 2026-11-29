@@ -19,6 +19,7 @@ from unittest.mock import ANY, MagicMock, call, patch
 import pytest
 
 import spindle_core.worker_process as m
+from spindle_core.callspec.retry import CLAIM_IDLE_MS, CLAIM_MARGIN_SECONDS, MAX_STEP_BUDGET_SECONDS
 from spindle_core.worker_process import WorkerSettings, main
 
 
@@ -44,9 +45,24 @@ class TestWorkerSettings:
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _make_tapestry_mock(has_step: bool = True):
+def _make_tapestry_mock(
+    has_step: bool = True,
+    timeout_seconds: float = 30.0,
+    comp_timeout_seconds: float | None = None,
+):
     t = MagicMock()
-    t.get.return_value = MagicMock() if has_step else None
+    if not has_step:
+        t.get.return_value = None
+        return t
+    step_cfg = MagicMock()
+    step_cfg.execute.timeout_seconds = timeout_seconds
+    if comp_timeout_seconds is None:
+        step_cfg.compensation = None
+    else:
+        step_cfg.compensation = MagicMock()
+        step_cfg.compensation.request = MagicMock()
+        step_cfg.compensation.request.timeout_seconds = comp_timeout_seconds
+    t.get.return_value = step_cfg
     return t
 
 
@@ -89,6 +105,7 @@ class TestMainNoStepType:
             result = main(argv=[])
         assert result == 2
         mock_rc.assert_not_called()
+
 
     def test_empty_step_type_returns_2(self):
         with patch("spindle_core.worker_process.WorkerSettings",
@@ -377,3 +394,78 @@ class TestWorkerSettingsHeartbeatIntervalValidation:
 
         assert result == 2
         mock_rc.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Claim-window margin check at startup
+# ---------------------------------------------------------------------------
+
+class TestMainClaimWindowMargin:
+    def test_exact_max_budget_with_exact_margin_succeeds(self):
+        boundary_timeout = CLAIM_IDLE_MS / 1000 - CLAIM_MARGIN_SECONDS
+        assert boundary_timeout == MAX_STEP_BUDGET_SECONDS
+        with patch("spindle_core.worker_process.WorkerSettings",
+                   return_value=_make_settings()), \
+             patch("spindle_core.worker_process.load_tapestry_store",
+                   return_value=_make_tapestry_mock(timeout_seconds=boundary_timeout)), \
+             patch("spindle_core.worker_process.run_connector") as mock_rc, \
+             patch("spindle_core.worker_process.redis.Redis.from_url",
+                   return_value=MagicMock()), \
+             patch("spindle_core.worker_process.signal.signal"):
+            result = main(argv=[])
+
+        assert result == 0
+        mock_rc.assert_called_once()
+
+    def test_execute_timeout_violating_margin_exits_2_with_stderr(self, capsys):
+        bad_timeout = CLAIM_IDLE_MS / 1000 - CLAIM_MARGIN_SECONDS + 0.001
+        with patch("spindle_core.worker_process.WorkerSettings",
+                   return_value=_make_settings()), \
+             patch("spindle_core.worker_process.load_tapestry_store",
+                   return_value=_make_tapestry_mock(timeout_seconds=bad_timeout)), \
+             patch("spindle_core.worker_process.run_connector") as mock_rc, \
+             patch("spindle_core.worker_process.redis.Redis.from_url") as mock_redis, \
+             patch("spindle_core.worker_process.signal.signal"):
+            result = main(argv=[])
+
+        assert result == 2
+        mock_rc.assert_not_called()
+        mock_redis.assert_not_called()
+        err = capsys.readouterr().err
+        assert "violates claim window margin" in err
+
+    def test_compensation_timeout_violating_margin_exits_2_with_stderr(self, capsys):
+        bad_comp = CLAIM_IDLE_MS / 1000 - CLAIM_MARGIN_SECONDS + 1.0
+        with patch("spindle_core.worker_process.WorkerSettings",
+                   return_value=_make_settings()), \
+             patch("spindle_core.worker_process.load_tapestry_store",
+                   return_value=_make_tapestry_mock(
+                       timeout_seconds=10.0, comp_timeout_seconds=bad_comp
+                   )), \
+             patch("spindle_core.worker_process.run_connector") as mock_rc, \
+             patch("spindle_core.worker_process.redis.Redis.from_url") as mock_redis, \
+             patch("spindle_core.worker_process.signal.signal"):
+            result = main(argv=[])
+
+        assert result == 2
+        mock_rc.assert_not_called()
+        mock_redis.assert_not_called()
+        err = capsys.readouterr().err
+        assert "compensation" in err
+        assert "violates claim window margin" in err
+
+    def test_non_finite_timeout_exits_2_with_stderr(self, capsys):
+        with patch("spindle_core.worker_process.WorkerSettings",
+                   return_value=_make_settings()), \
+             patch("spindle_core.worker_process.load_tapestry_store",
+                   return_value=_make_tapestry_mock(timeout_seconds=float("nan"))), \
+             patch("spindle_core.worker_process.run_connector") as mock_rc, \
+             patch("spindle_core.worker_process.redis.Redis.from_url") as mock_redis, \
+             patch("spindle_core.worker_process.signal.signal"):
+            result = main(argv=[])
+
+        assert result == 2
+        mock_rc.assert_not_called()
+        mock_redis.assert_not_called()
+        err = capsys.readouterr().err
+        assert "violates claim window margin" in err

@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import signal
 import socket
+import sys
 import threading
 from pathlib import Path
 
@@ -22,6 +24,7 @@ from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from spindle_core.api.dependencies import TapestryLoadError, load_tapestry_store
+from spindle_core.callspec.retry import CLAIM_IDLE_MS, CLAIM_MARGIN_SECONDS
 from spindle_core.connectors.runner import run_connector
 
 logger = logging.getLogger(__name__)
@@ -99,7 +102,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    if tapestry.get(step_type) is None:
+    step_config = tapestry.get(step_type)
+    if step_config is None:
         logger.error(
             "worker_process: step_type %r not found in tapestry; "
             "check tapestry config at %s",
@@ -107,6 +111,28 @@ def main(argv: list[str] | None = None) -> int:
             settings.TAPESTRY_PATH,
         )
         return 2
+
+    timeouts_to_check: list[tuple[str, float]] = [
+        ("execute", step_config.execute.timeout_seconds)
+    ]
+    if step_config.compensation is not None and step_config.compensation.request is not None:
+        timeouts_to_check.append(
+            ("compensation", step_config.compensation.request.timeout_seconds)
+        )
+
+    for phase, timeout_seconds in timeouts_to_check:
+        if (
+            not math.isfinite(timeout_seconds)
+            or CLAIM_IDLE_MS / 1000 - timeout_seconds < CLAIM_MARGIN_SECONDS
+        ):
+            msg = (
+                f"worker_process: step_type {step_type!r} {phase} timeout_seconds="
+                f"{timeout_seconds!r} violates claim window margin "
+                f"(claim_idle_ms/1000={CLAIM_IDLE_MS / 1000}, margin={CLAIM_MARGIN_SECONDS})"
+            )
+            logger.error("%s", msg)
+            print(msg, file=sys.stderr)
+            return 2
 
     # --- redis ---
     redis_client = redis.Redis.from_url(

@@ -18,6 +18,7 @@ import threading
 
 import redis
 
+from spindle_core.callspec.retry import CLAIM_IDLE_MS
 from spindle_core.streams.consumer import consume_loop, ensure_group
 from spindle_core.streams.keys import RESULTS_STREAM_KEY, WORK_STREAM_PREFIX
 from spindle_core.tapestry.loader import TapestryStore
@@ -90,6 +91,8 @@ class ConnectorConsumer:
             self._handle_message,
             stream=self._stream,
             group=WORK_GROUP_NAME,
+            batch_size=1,
+            claim_idle_ms=CLAIM_IDLE_MS,
             stop=self._stop,
         )
 

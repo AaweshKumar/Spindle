@@ -5,6 +5,7 @@ No mocking required — pure Python parsing.
 
 import pytest
 
+from spindle_core.callspec.retry import MAX_STEP_BUDGET_SECONDS
 from spindle_core.tapestry.loader import TapestryStore
 
 
@@ -188,3 +189,65 @@ def test_custom_ok_status_codes_parsed():
     store = TapestryStore.from_dict(config)
     cfg = store.get("Foo")
     assert cfg.execute_success_check.ok_status_codes == frozenset({201, 204})
+
+
+# ---- timeout_seconds bounds ----
+
+def test_execute_timeout_default_unchanged():
+    store = TapestryStore.from_dict({
+        "steps": [{"step_type": "Foo", "execute": {"url": "http://foo"}}]
+    })
+    assert store.get("Foo").execute.timeout_seconds == 30.0
+
+
+def test_execute_timeout_exact_max_budget_accepted():
+    store = TapestryStore.from_dict({
+        "steps": [{
+            "step_type": "Foo",
+            "execute": {"url": "http://foo", "timeout_seconds": MAX_STEP_BUDGET_SECONDS},
+        }]
+    })
+    assert store.get("Foo").execute.timeout_seconds == MAX_STEP_BUDGET_SECONDS
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [
+        0,
+        0.0,
+        -1,
+        -0.5,
+        MAX_STEP_BUDGET_SECONDS + 1e-6,
+        MAX_STEP_BUDGET_SECONDS + 1.0,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+    ],
+)
+def test_execute_timeout_invalid_raises_value_error(bad_timeout):
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        TapestryStore.from_dict({
+            "steps": [{
+                "step_type": "Foo",
+                "execute": {"url": "http://foo", "timeout_seconds": bad_timeout},
+            }]
+        })
+
+
+def test_compensation_timeout_above_max_budget_raises_value_error():
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        TapestryStore.from_dict({
+            "steps": [{
+                "step_type": "Foo",
+                "execute": {"url": "http://foo", "timeout_seconds": 10.0},
+                "compensation": {
+                    "requires_manual_review": False,
+                    "request": {
+                        "url": "http://foo/undo",
+                        "timeout_seconds": MAX_STEP_BUDGET_SECONDS + 0.001,
+                    },
+                },
+            }]
+        })

@@ -9,6 +9,10 @@
 
 from __future__ import annotations
 
+import math
+
+from spindle_core.callspec.retry import MAX_STEP_BUDGET_SECONDS
+
 from .models import CompensationConfig, RequestConfig, StepConfig, SuccessCheck
 
 
@@ -31,12 +35,35 @@ def _parse_success_check(raw: dict) -> SuccessCheck:
 
 
 def _parse_request_config(raw: dict) -> RequestConfig:
+    raw_timeout = raw.get("timeout_seconds", 30.0)
+    if isinstance(raw_timeout, bool):
+        raise ValueError(
+            f"timeout_seconds must be a finite number > 0 and <= {MAX_STEP_BUDGET_SECONDS}, "
+            f"got {raw_timeout!r}"
+        )
+    try:
+        timeout_seconds = float(raw_timeout)
+    except TypeError as exc:
+        raise ValueError(
+            f"timeout_seconds must be a finite number > 0 and <= {MAX_STEP_BUDGET_SECONDS}, "
+            f"got {raw_timeout!r}"
+        ) from exc
+    if (
+        math.isnan(timeout_seconds)
+        or math.isinf(timeout_seconds)
+        or timeout_seconds <= 0
+        or timeout_seconds > MAX_STEP_BUDGET_SECONDS
+    ):
+        raise ValueError(
+            f"timeout_seconds must be a finite number > 0 and <= {MAX_STEP_BUDGET_SECONDS}, "
+            f"got {timeout_seconds!r}"
+        )
     return RequestConfig(
         url=raw["url"],  # required — KeyError on missing
         method=raw.get("method", "POST"),
         field_mapping=dict(raw.get("field_mapping") or {}),
         headers=dict(raw.get("headers") or {}),
-        timeout_seconds=float(raw.get("timeout_seconds", 30.0)),
+        timeout_seconds=timeout_seconds,
     )
 
 

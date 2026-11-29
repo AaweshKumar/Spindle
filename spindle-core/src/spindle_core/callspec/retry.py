@@ -11,6 +11,8 @@ import urllib.error
 from dataclasses import dataclass
 
 MAX_STEP_BUDGET_SECONDS: float = 120.0
+CLAIM_MARGIN_SECONDS: float = 15.0
+CLAIM_IDLE_MS: int = int((MAX_STEP_BUDGET_SECONDS + CLAIM_MARGIN_SECONDS) * 1000)
 RETRYABLE_STATUS: frozenset[int] = frozenset({429, *range(500, 600)})
 
 
