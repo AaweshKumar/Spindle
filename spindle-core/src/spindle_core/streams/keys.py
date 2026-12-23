@@ -14,6 +14,9 @@ DEAD_COMMANDS_STREAM_KEY = "spindle:dead:commands"
 # Dead-letter stream for result messages that cannot be decoded or processed.
 DEAD_RESULTS_STREAM_KEY = "spindle:dead:results"
 
+# Prefix for per-step-type dead-letter work streams (spindle:dead:work:{step_type}).
+DEAD_WORK_STREAM_PREFIX = "spindle:dead:work:"
+
 # Consumer-group names — kept together so all stream identities are visible in
 # one place.  Each group name is unique across the system.
 ROUTER_GROUP_NAME = "spindle-router"

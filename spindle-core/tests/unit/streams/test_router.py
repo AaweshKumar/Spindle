@@ -8,7 +8,7 @@ The test double pattern mirrors test_consumer.py and test_results.py.
 from __future__ import annotations
 
 import threading
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -381,6 +381,17 @@ def test_run_router_supervised_exits_cleanly_when_stop_set_before_start():
     assert called["n"] == 0, "run() should not have been called"
 
 
+def test_router_run_passes_dead_letter_stream_to_consume_loop():
+    router, _ = _make_router()
+    stop = threading.Event()
+    stop.set()
+
+    with patch("spindle_core.streams.router.consume_loop") as mock_loop:
+        router.run(stop=stop)
+
+    assert mock_loop.call_args.kwargs["dead_letter_stream"] == "spindle:dead:commands"
+
+
 # ---------------------------------------------------------------------------
 # Stop-hook: consume_loop exits when stop is set
 # ---------------------------------------------------------------------------
@@ -402,6 +413,7 @@ def test_consume_loop_exits_when_stop_is_set():
             handler=MagicMock(),
             block_ms=50,
             stop=stop,
+            dead_letter_stream="spindle:dead:test",
         ),
         daemon=True,
     )
@@ -428,7 +440,7 @@ def test_consume_loop_stop_none_preserves_behaviour():
         handled.append(msg_id)
 
     with pytest.raises(RuntimeError, match="stop loop"):
-        consume_loop(r, "test-consumer", _handler)
+        consume_loop(r, "test-consumer", _handler, dead_letter_stream="spindle:dead:test")
 
     assert handled == ["msg-1"]
     r.xack.assert_called_once()

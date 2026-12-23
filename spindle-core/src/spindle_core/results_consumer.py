@@ -21,7 +21,11 @@ from spindle_core.persistence.database import create_db_engine, make_session_fac
 from spindle_core.persistence.repositories import PgSagaRepository
 from spindle_core.orchestrator.runner import Runner
 from spindle_core.streams.consumer import consume_loop
-from spindle_core.streams.keys import RESULTS_GROUP_NAME, RESULTS_STREAM_KEY
+from spindle_core.streams.keys import (
+    DEAD_RESULTS_STREAM_KEY,
+    RESULTS_GROUP_NAME,
+    RESULTS_STREAM_KEY,
+)
 from spindle_core.streams.results import make_dead_letter_writer, make_result_handler
 
 logger = logging.getLogger(__name__)
@@ -60,6 +64,7 @@ def run(
         stream=RESULTS_STREAM_KEY,
         group=RESULTS_GROUP_NAME,
         stop=stop,
+        dead_letter_stream=DEAD_RESULTS_STREAM_KEY,
     )
 
 

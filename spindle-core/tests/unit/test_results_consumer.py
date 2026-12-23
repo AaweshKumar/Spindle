@@ -78,6 +78,20 @@ def test_run_passes_stop_event_to_consume_loop():
     assert mock_loop.call_args.kwargs.get("stop") is stop
 
 
+def test_run_passes_dead_letter_stream_to_consume_loop():
+    from spindle_core import results_consumer
+
+    r = MagicMock()
+    runner = FakeRunner()
+    stop = threading.Event()
+    stop.set()
+
+    with patch.object(results_consumer, "consume_loop") as mock_loop:
+        results_consumer.run(stop, redis_client=r, runner=runner, consumer_name="test-c")
+
+    assert mock_loop.call_args.kwargs["dead_letter_stream"] == "spindle:dead:results"
+
+
 def test_run_passes_callable_handler_to_consume_loop():
     from spindle_core import results_consumer
 

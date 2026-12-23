@@ -18,9 +18,13 @@ import threading
 
 import redis
 
-from spindle_core.callspec.retry import CLAIM_IDLE_MS
+from spindle_core.callspec.retry import CLAIM_IDLE_MS, CONNECTOR_MAX_DELIVERIES
 from spindle_core.streams.consumer import consume_loop, ensure_group
-from spindle_core.streams.keys import RESULTS_STREAM_KEY, WORK_STREAM_PREFIX
+from spindle_core.streams.keys import (
+    DEAD_WORK_STREAM_PREFIX,
+    RESULTS_STREAM_KEY,
+    WORK_STREAM_PREFIX,
+)
 from spindle_core.tapestry.loader import TapestryStore
 
 from .caller import HttpClient, UrllibHttpClient, call_endpoint, is_success
@@ -94,6 +98,8 @@ class ConnectorConsumer:
             batch_size=1,
             claim_idle_ms=CLAIM_IDLE_MS,
             stop=self._stop,
+            dead_letter_stream=f"{DEAD_WORK_STREAM_PREFIX}{self._step_type}",
+            max_deliveries=CONNECTOR_MAX_DELIVERIES,
         )
 
     def handle_once(self, message_id: str, fields: dict[str, str]) -> None:

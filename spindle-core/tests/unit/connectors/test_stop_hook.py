@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
-from spindle_core.callspec.retry import CLAIM_IDLE_MS
+from spindle_core.callspec.retry import CLAIM_IDLE_MS, CONNECTOR_MAX_DELIVERIES
 from spindle_core.connectors.consumer import WORK_GROUP_NAME, ConnectorConsumer
 from spindle_core.connectors.runner import run_connector
 from spindle_core.tapestry.loader import TapestryStore
@@ -94,6 +94,21 @@ class TestConnectorConsumerRunPassesStop:
         kwargs = mock_cl.call_args.kwargs
         assert kwargs.get("claim_idle_ms") == CLAIM_IDLE_MS
         assert kwargs.get("claim_idle_ms") == 135_000
+
+    def test_run_passes_dead_letter_stream_for_step_type(self):
+        consumer = self._make_consumer()
+        with patch("spindle_core.connectors.consumer.consume_loop") as mock_cl:
+            consumer.run()
+        kwargs = mock_cl.call_args.kwargs
+        assert kwargs["dead_letter_stream"] == f"spindle:dead:work:{STEP_TYPE}"
+
+    def test_run_passes_connector_max_deliveries(self):
+        consumer = self._make_consumer()
+        with patch("spindle_core.connectors.consumer.consume_loop") as mock_cl:
+            consumer.run()
+        kwargs = mock_cl.call_args.kwargs
+        assert kwargs["max_deliveries"] == CONNECTOR_MAX_DELIVERIES
+        assert kwargs["max_deliveries"] == 3
 
 
 # ---------------------------------------------------------------------------

@@ -89,6 +89,7 @@ class CommandRouter:
             stream=STREAM_KEY,
             group=ROUTER_GROUP_NAME,
             stop=stop,
+            dead_letter_stream=DEAD_COMMANDS_STREAM_KEY,
         )
 
     def route_once(self, message_id: str, fields: dict[str, str]) -> None:
