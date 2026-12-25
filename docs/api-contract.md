@@ -228,7 +228,7 @@ Responses:
 
 Auth: none.
 
-Readiness probe: checks postgres, redis, outbox_relay, and command_router.
+Readiness probe: checks postgres, redis, outbox_relay, command_router, and sweeper.
 
 Responses:
 

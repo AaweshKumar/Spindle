@@ -9,7 +9,8 @@
 1. Builds shared resources in order onto ``app.state``.
 2. Starts the outbox relay in a daemon thread.
 3. Starts the command router in a daemon thread.
-4. On shutdown, stops both threads gracefully and tears down resources in
+4. Starts the deadline sweeper in a daemon thread.
+5. On shutdown, stops all three threads gracefully and tears down resources in
    reverse.
 
 If any startup step fails, all resources built so far are unwound in reverse
@@ -32,10 +33,12 @@ from fastapi import FastAPI
 from spindle_core.api.dependencies import load_tapestry_store
 from spindle_core.config import Settings
 from spindle_core.orchestrator.publisher import OutboxRelay
+from spindle_core.orchestrator.runner import Runner
 from spindle_core.persistence.database import create_db_engine, make_session_factory
 from spindle_core.persistence.repositories import PgSagaRepository
 from spindle_core.streams.producer import RedisCommandBus
 from spindle_core.streams.router import CommandRouter
+from spindle_core.sweeper import Sweeper
 from spindle_core.templates.loader import TemplateStore
 
 logger = logging.getLogger(__name__)
@@ -46,6 +49,8 @@ _RELAY_JOIN_TIMEOUT = 5.0
 # router.run(stop) returns within one block_ms interval (≤ 2 s) once stop is
 # set, so the join should complete well within this limit.
 _ROUTER_JOIN_TIMEOUT = 5.0
+# How long (seconds) to wait for the sweeper thread to finish after stop is set.
+_SWEEPER_JOIN_TIMEOUT = 5.0
 
 
 def _run_relay_supervised(
@@ -112,6 +117,34 @@ def _run_router_supervised(
             backoff = min(backoff * 2, _MAX_BACKOFF)
 
 
+def _run_sweeper_supervised(
+    sweeper: Sweeper,
+    stop: threading.Event,
+) -> None:
+    """Run the deadline sweeper with exponential-backoff restart on failure.
+
+    Mirrors ``_run_router_supervised``: exits immediately on clean return when
+    ``stop`` is set, otherwise waits ``backoff`` seconds (1 s doubling to 30 s)
+    and restarts.
+
+    Never logs URLs, passwords, or secrets.
+    """
+    _MIN_BACKOFF = 1.0
+    _MAX_BACKOFF = 30.0
+    backoff = _MIN_BACKOFF
+    while not stop.is_set():
+        try:
+            sweeper.run(stop)
+            # Clean return from run() means stop was set; exit supervisor loop.
+            break
+        except Exception:
+            logger.exception(
+                "sweeper crashed; restarting in %.0fs", backoff
+            )
+            stop.wait(backoff)
+            backoff = min(backoff * 2, _MAX_BACKOFF)
+
+
 def make_lifespan(settings: Settings) -> Callable[[FastAPI], AsyncGenerator[None, None]]:
     """Return an async context manager factory suitable for FastAPI(lifespan=…).
 
@@ -128,6 +161,7 @@ def make_lifespan(settings: Settings) -> Callable[[FastAPI], AsyncGenerator[None
         stop_event: threading.Event | None = None
         relay_thread: threading.Thread | None = None
         router_thread: threading.Thread | None = None
+        sweeper_thread: threading.Thread | None = None
 
         try:
             # 1. Database engine
@@ -195,18 +229,35 @@ def make_lifespan(settings: Settings) -> Callable[[FastAPI], AsyncGenerator[None
             router_thread.start()
             app.state.router_thread = router_thread
 
+            # 8. Deadline sweeper in a daemon thread.
+            # Reuses relay_repo so STEP_TIMEOUT_SECONDS matches across API writes and sweeps.
+            sweeper_runner = Runner(relay_repo)
+            sweeper = Sweeper(
+                relay_repo,
+                sweeper_runner,
+                interval_seconds=settings.SWEEP_INTERVAL_SECONDS,
+            )
+            sweeper_thread = threading.Thread(
+                target=_run_sweeper_supervised,
+                args=(sweeper, stop_event),
+                daemon=True,
+                name="sweeper",
+            )
+            sweeper_thread.start()
+            app.state.sweeper_thread = sweeper_thread
+
             logger.info("Spindle startup complete")
             yield  # application is running
 
         except Exception:
             logger.exception("Spindle startup failed — unwinding")
-            _shutdown(stop_event, relay_thread, router_thread, redis_client, engine)
+            _shutdown(stop_event, relay_thread, router_thread, sweeper_thread, redis_client, engine)
             raise
 
         else:
             # Normal shutdown path.
             logger.info("Spindle shutdown starting")
-            _shutdown(stop_event, relay_thread, router_thread, redis_client, engine)
+            _shutdown(stop_event, relay_thread, router_thread, sweeper_thread, redis_client, engine)
             logger.info("Spindle shutdown complete")
 
     return _lifespan
@@ -216,10 +267,11 @@ def _shutdown(
     stop_event: threading.Event | None,
     relay_thread: threading.Thread | None,
     router_thread: threading.Thread | None,
+    sweeper_thread: threading.Thread | None,
     redis_client: "redis_lib.Redis | None",
     engine: object | None,
 ) -> None:
-    """Stop the relay and router threads, close Redis, and dispose the DB engine.
+    """Stop the relay, router, and sweeper threads, close Redis, and dispose the DB engine.
 
     Mirrors the reverse of startup order.  Each step is attempted even if a
     previous one fails so all resources are released.
@@ -234,6 +286,10 @@ def _shutdown(
         router_thread.join(timeout=_ROUTER_JOIN_TIMEOUT)
         if router_thread.is_alive():
             logger.warning("command-router thread did not stop within %ss", _ROUTER_JOIN_TIMEOUT)
+    if sweeper_thread is not None and sweeper_thread.is_alive():
+        sweeper_thread.join(timeout=_SWEEPER_JOIN_TIMEOUT)
+        if sweeper_thread.is_alive():
+            logger.warning("sweeper thread did not stop within %ss", _SWEEPER_JOIN_TIMEOUT)
 
     if redis_client is not None:
         try:

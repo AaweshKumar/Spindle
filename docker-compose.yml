@@ -12,6 +12,7 @@ x-app-env: &app-env
   ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
   ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:?ADMIN_PASSWORD_HASH is required}
   CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-[]}
+  STEP_TIMEOUT_SECONDS: ${STEP_TIMEOUT_SECONDS:-900}
 
 services:
   postgres:
@@ -62,6 +63,7 @@ services:
       <<: *app-env
       TAPESTRY_PATH: /app/config/tapestry.yaml
       SAGA_TEMPLATES_DIR: /app/config/templates
+      SWEEP_INTERVAL_SECONDS: ${SWEEP_INTERVAL_SECONDS:-5}
     volumes:
       - ./examples/order-fulfillment/tapestry.yaml:/app/config/tapestry.yaml:ro
       - ./examples/order-fulfillment/templates:/app/config/templates:ro

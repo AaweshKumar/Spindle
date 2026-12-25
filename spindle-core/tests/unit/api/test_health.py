@@ -52,10 +52,11 @@ def _dead_thread():
 
 
 def _client_all_ok(settings: Settings) -> TestClient:
-    """TestClient with all 4 checks green (no lifespan)."""
+    """TestClient with all 5 checks green (no lifespan)."""
     app = create_app(settings)
     app.state.relay_thread = _alive_thread()
     app.state.router_thread = _alive_thread()
+    app.state.sweeper_thread = _alive_thread()
     client = TestClient(app, raise_server_exceptions=True)
     return client
 
@@ -82,6 +83,7 @@ def test_health_all_ok_returns_200():
             "redis": "ok",
             "outbox_relay": "ok",
             "command_router": "ok",
+            "sweeper": "ok",
         },
     }
     assert resp.headers["cache-control"] == "no-store"
@@ -89,16 +91,20 @@ def test_health_all_ok_returns_200():
 
 
 # ---------------------------------------------------------------------------
-# Test 2 — each of the 4 checks fails alone → 503, only that check "fail"
+# Test 2 — each of the 5 checks fails alone → 503, only that check "fail"
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("failing_check", ["postgres", "redis", "outbox_relay", "command_router"])
+@pytest.mark.parametrize(
+    "failing_check",
+    ["postgres", "redis", "outbox_relay", "command_router", "sweeper"],
+)
 def test_health_one_check_fails_returns_503(failing_check):
     settings = _make_settings()
 
     app = create_app(settings)
     app.state.relay_thread = _alive_thread()
     app.state.router_thread = _alive_thread()
+    app.state.sweeper_thread = _alive_thread()
 
     pg_ok = failing_check != "postgres"
     rd_ok = failing_check != "redis"
@@ -107,6 +113,8 @@ def test_health_one_check_fails_returns_503(failing_check):
         app.state.relay_thread = _dead_thread()
     if failing_check == "command_router":
         app.state.router_thread = _dead_thread()
+    if failing_check == "sweeper":
+        app.state.sweeper_thread = _dead_thread()
 
     with (
         patch("spindle_core.api.health._check_postgres", return_value=pg_ok),
@@ -136,6 +144,7 @@ def test_health_redis_exception_does_not_leak_secret(caplog):
     app = create_app(settings)
     app.state.relay_thread = _alive_thread()
     app.state.router_thread = _alive_thread()
+    app.state.sweeper_thread = _alive_thread()
 
     with (
         patch("spindle_core.api.health._check_postgres", return_value=True),
@@ -178,6 +187,7 @@ def test_health_all_checks_evaluated_even_when_first_fails():
     app = create_app(settings)
     app.state.relay_thread = _dead_thread()
     app.state.router_thread = _dead_thread()
+    app.state.sweeper_thread = _dead_thread()
 
     with (
         patch("spindle_core.api.health._check_postgres", side_effect=_pg),
@@ -213,18 +223,20 @@ def test_health_missing_thread_attrs_returns_503_not_500():
     body = resp.json()
     assert body["checks"]["outbox_relay"] == "fail"
     assert body["checks"]["command_router"] == "fail"
+    assert body["checks"]["sweeper"] == "fail"
 
 
 # ---------------------------------------------------------------------------
 # Test 6 — is_alive() returns False → thread check "fail"
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("dead_thread", ["relay", "router"])
+@pytest.mark.parametrize("dead_thread", ["relay", "router", "sweeper"])
 def test_health_dead_thread_returns_fail(dead_thread):
     settings = _make_settings()
     app = create_app(settings)
     app.state.relay_thread = _dead_thread() if dead_thread == "relay" else _alive_thread()
     app.state.router_thread = _dead_thread() if dead_thread == "router" else _alive_thread()
+    app.state.sweeper_thread = _dead_thread() if dead_thread == "sweeper" else _alive_thread()
 
     with (
         patch("spindle_core.api.health._check_postgres", return_value=True),
@@ -235,7 +247,11 @@ def test_health_dead_thread_returns_fail(dead_thread):
 
     assert resp.status_code == 503
     body = resp.json()
-    expected_key = "outbox_relay" if dead_thread == "relay" else "command_router"
+    expected_key = {
+        "relay": "outbox_relay",
+        "router": "command_router",
+        "sweeper": "sweeper",
+    }[dead_thread]
     assert body["checks"][expected_key] == "fail"
 
 
@@ -310,7 +326,7 @@ def test_check_redis_uses_dedicated_client_and_always_closes():
 # Test 9 — response always contains all 4 keys even when multiple fail
 # ---------------------------------------------------------------------------
 
-def test_health_response_always_has_all_four_keys():
+def test_health_response_always_has_all_five_keys():
     settings = _make_settings()
     app = create_app(settings)
     # No thread attrs → both thread checks fail
@@ -322,15 +338,21 @@ def test_health_response_always_has_all_four_keys():
         resp = client.get("/health")
 
     body = resp.json()
-    assert set(body["checks"].keys()) == {"postgres", "redis", "outbox_relay", "command_router"}
+    assert set(body["checks"].keys()) == {
+        "postgres",
+        "redis",
+        "outbox_relay",
+        "command_router",
+        "sweeper",
+    }
 
 
 # ---------------------------------------------------------------------------
-# Test 10 — lifespan exposes relay_thread / router_thread on app.state
+# Test 10 — lifespan exposes relay_thread / router_thread / sweeper_thread on app.state
 # ---------------------------------------------------------------------------
 
 def test_lifespan_exposes_threads_on_app_state():
-    """During lifespan both thread attrs exist on app.state and are alive; dead after."""
+    """During lifespan all three thread attrs exist on app.state and are alive; dead after."""
     from fastapi import FastAPI
     from spindle_core.api.lifespan import make_lifespan
 
@@ -363,11 +385,17 @@ def test_lifespan_exposes_threads_on_app_state():
                 assert app.state.router_thread.is_alive()
                 assert app.state.router_thread.name == "command-router"
 
+                assert isinstance(app.state.sweeper_thread, threading.Thread)
+                assert app.state.sweeper_thread.is_alive()
+                assert app.state.sweeper_thread.name == "sweeper"
+
                 relay = app.state.relay_thread
                 router = app.state.router_thread
+                sweeper = app.state.sweeper_thread
 
             assert not relay.is_alive()
             assert not router.is_alive()
+            assert not sweeper.is_alive()
 
     asyncio.run(_run())
 

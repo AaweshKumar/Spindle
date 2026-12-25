@@ -92,6 +92,8 @@ class Settings(BaseSettings):
     # -- Step deadlines ------------------------------------------------------
     # Timeout in seconds before a dispatched step or compensation expires.
     STEP_TIMEOUT_SECONDS: float = 900
+    # Interval in seconds between sweeper scans for expired sagas.
+    SWEEP_INTERVAL_SECONDS: float = 5
 
     @field_validator("JWT_SECRET")
     @classmethod
@@ -125,6 +127,14 @@ class Settings(BaseSettings):
         """Require a finite positive timeout so deadlines are always in the future."""
         if not math.isfinite(v) or v <= 0:
             raise ValueError("STEP_TIMEOUT_SECONDS must be > 0")
+        return v
+
+    @field_validator("SWEEP_INTERVAL_SECONDS")
+    @classmethod
+    def _sweep_interval_positive(cls, v: float) -> float:
+        """Require a finite positive sweep interval."""
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError("SWEEP_INTERVAL_SECONDS must be > 0")
         return v
 
 

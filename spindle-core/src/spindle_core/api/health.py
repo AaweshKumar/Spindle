@@ -4,8 +4,8 @@
 
 """Unauthenticated readiness check endpoint.
 
-Returns 200 when all four subsystems are reachable, 503 otherwise.
-All four checks are always evaluated; one failure does not skip the rest.
+Returns 200 when all five subsystems are reachable, 503 otherwise.
+All five checks are always evaluated; one failure does not skip the rest.
 Never logs URLs, hostnames, passwords, or secrets — only the exception class name.
 """
 
@@ -70,7 +70,7 @@ def get_health(
     request: Request,
     settings: Settings = Depends(get_settings),
 ) -> Response:
-    """Readiness probe: checks postgres, redis, outbox_relay, and command_router."""
+    """Readiness probe: checks postgres, redis, outbox_relay, command_router, and sweeper."""
     pg_ok = _check_postgres(settings)
     rd_ok = _check_redis(settings)
 
@@ -80,11 +80,15 @@ def get_health(
     router_thread = getattr(request.app.state, "router_thread", None)
     router_ok = router_thread is not None and router_thread.is_alive()
 
+    sweeper_thread = getattr(request.app.state, "sweeper_thread", None)
+    sweeper_ok = sweeper_thread is not None and sweeper_thread.is_alive()
+
     checks = {
         "postgres": "ok" if pg_ok else "fail",
         "redis": "ok" if rd_ok else "fail",
         "outbox_relay": "ok" if relay_ok else "fail",
         "command_router": "ok" if router_ok else "fail",
+        "sweeper": "ok" if sweeper_ok else "fail",
     }
     all_ok = all(v == "ok" for v in checks.values())
     status_code = 200 if all_ok else 503
