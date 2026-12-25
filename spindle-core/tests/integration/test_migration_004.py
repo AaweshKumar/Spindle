@@ -55,7 +55,7 @@ def test_migration_004_legacy_row_and_round_trip() -> None:
     cfg.set_main_option("script_location", "migrations")
     cfg.config_file_name = None
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_current_head() == "004"
+    assert "004" in [r.revision for r in script.walk_revisions()]
 
     try:
         # 1. Upgrade to 003 first
@@ -74,8 +74,8 @@ def test_migration_004_legacy_row_and_round_trip() -> None:
             """
         )
 
-        # 3. Upgrade to head (004)
-        command.upgrade(cfg, "head")
+        # 3. Upgrade to 004
+        command.upgrade(cfg, "004")
 
         # 4. Verify legacy row has default source='template' and NULL snapshot/input
         c.execute("SELECT source, definition_snapshot, input FROM sagas WHERE saga_id = 'legacy-saga-1';")
@@ -159,8 +159,8 @@ def test_migration_004_legacy_row_and_round_trip() -> None:
         assert c.fetchone()[0] is None
         pg_conn.close()
 
-        # 13. Re-upgrade to head (004)
-        command.upgrade(cfg, "head")
+        # 13. Re-upgrade to 004
+        command.upgrade(cfg, "004")
 
     finally:
         if old_db_url is not None:

@@ -82,7 +82,10 @@ def main() -> int:
         settings = get_settings()
         engine = create_db_engine(settings.DATABASE_URL.get_secret_value())
         session_factory = make_session_factory(engine)
-        repo = PgSagaRepository(session_factory)
+        repo = PgSagaRepository(
+            session_factory,
+            step_timeout_seconds=settings.STEP_TIMEOUT_SECONDS,
+        )
         runner = Runner(repo)
         redis_client = redis.Redis.from_url(
             settings.REDIS_URL.get_secret_value(),

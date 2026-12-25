@@ -82,7 +82,10 @@ def load_tapestry_store(path: Path) -> TapestryStore:
 # Fixed-name dependency providers (P2 contract)
 # ---------------------------------------------------------------------------
 
-def get_saga_repository(request: Request) -> PgSagaRepository:
+def get_saga_repository(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> PgSagaRepository:
     """Return a PgSagaRepository bound to the app's session factory.
 
     PgSagaRepository accepts a *session factory* (a callable that returns a
@@ -92,7 +95,10 @@ def get_saga_repository(request: Request) -> PgSagaRepository:
     This matches how PgSagaRepository.load / .save each do
     ``with self._session_factory() as session``.
     """
-    return PgSagaRepository(request.app.state.session_factory)
+    return PgSagaRepository(
+        request.app.state.session_factory,
+        step_timeout_seconds=settings.STEP_TIMEOUT_SECONDS,
+    )
 
 
 def get_command_bus(request: Request) -> RedisCommandBus:

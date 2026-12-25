@@ -165,7 +165,10 @@ def make_lifespan(settings: Settings) -> Callable[[FastAPI], AsyncGenerator[None
             # 6. Outbox relay in a daemon thread.
             # Each replica runs one relay; the engine's idempotency_key guard
             # makes concurrent relays safe (at-least-once delivery).
-            relay_repo = PgSagaRepository(session_factory)
+            relay_repo = PgSagaRepository(
+                session_factory,
+                step_timeout_seconds=settings.STEP_TIMEOUT_SECONDS,
+            )
             relay_bus = RedisCommandBus(redis_client)
             relay = OutboxRelay(relay_repo, relay_bus)
 

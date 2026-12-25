@@ -20,6 +20,7 @@ output.  To read the actual value in application code, call:
 
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -88,6 +89,10 @@ class Settings(BaseSettings):
     # None (the default) allows any host permitted by callspec security rules.
     SERVICE_ALLOWED_HOSTS: str | None = None
 
+    # -- Step deadlines ------------------------------------------------------
+    # Timeout in seconds before a dispatched step or compensation expires.
+    STEP_TIMEOUT_SECONDS: float = 900
+
     @field_validator("JWT_SECRET")
     @classmethod
     def _jwt_secret_min_length(cls, v: SecretStr) -> SecretStr:
@@ -112,6 +117,14 @@ class Settings(BaseSettings):
             raise ValueError(
                 "ADMIN_PASSWORD_HASH must be an argon2 hash (starts with '$argon2')"
             )
+        return v
+
+    @field_validator("STEP_TIMEOUT_SECONDS")
+    @classmethod
+    def _step_timeout_positive(cls, v: float) -> float:
+        """Require a finite positive timeout so deadlines are always in the future."""
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError("STEP_TIMEOUT_SECONDS must be > 0")
         return v
 
 

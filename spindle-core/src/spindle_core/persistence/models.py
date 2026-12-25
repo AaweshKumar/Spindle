@@ -40,10 +40,19 @@ class SagaModel(Base):
     )
     definition_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
     input: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    deadline_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     __table_args__ = (
         Index("ix_sagas_created_at", "created_at", "saga_id"),
         Index("ix_sagas_status_created_at", "status", "created_at", "saga_id"),
+        Index(
+            "ix_sagas_deadline_at",
+            "deadline_at",
+            "saga_id",
+            postgresql_where=text("deadline_at IS NOT NULL"),
+        ),
         CheckConstraint(
             "source IN ('template', 'workflow')", name="ck_sagas_source_values"
         ),

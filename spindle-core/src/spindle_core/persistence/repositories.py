@@ -1,6 +1,7 @@
+import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
@@ -89,8 +90,15 @@ def _row_to_summary(row: SagaModel) -> SagaSummary:
 class PgSagaRepository:
     """Implements SagaRepository and OutboxStore protocols using SQLAlchemy sessions."""
 
-    def __init__(self, session_factory):
+    def __init__(self, session_factory, step_timeout_seconds: float = 900) -> None:
+        if (
+            isinstance(step_timeout_seconds, bool)
+            or not math.isfinite(step_timeout_seconds)
+            or step_timeout_seconds <= 0
+        ):
+            raise ValueError("step_timeout_seconds must be a finite number > 0")
         self._session_factory = session_factory
+        self._step_timeout = timedelta(seconds=step_timeout_seconds)
 
     # -- SagaRepository --
 
@@ -132,6 +140,9 @@ class PgSagaRepository:
         with self._session_factory() as session:
             try:
                 with session.begin():
+                    deadline_expr = (
+                        func.now() + self._step_timeout if commands else None
+                    )
                     if expected_version == 0:
                         # insert: saga must not exist yet
                         session.add(SagaModel(
@@ -144,6 +155,7 @@ class PgSagaRepository:
                             source=source,
                             definition_snapshot=definition_snapshot,
                             input=input_data,
+                            deadline_at=deadline_expr,
                         ))
                     else:
                         # update with OCC check; bump updated_at to track transitions
@@ -155,6 +167,7 @@ class PgSagaRepository:
                                 version=expected_version + 1,
                                 status=new_state.status.value,
                                 updated_at=func.now(),
+                                deadline_at=deadline_expr,
                             )
                         )
                         if result.rowcount == 0:
@@ -211,6 +224,28 @@ class PgSagaRepository:
         with self._session_factory() as session:
             rows = session.execute(stmt).scalars().all()
             return [_row_to_summary(r) for r in rows]
+
+    def find_expired(self, limit: int) -> list[tuple[str, SagaState]]:
+        """Return up to limit sagas whose deadline_at <= DB now(), oldest first.
+
+        Returns (saga_id, state) pairs read from the same row.
+        """
+        if isinstance(limit, bool) or not (1 <= limit <= 1000):
+            raise ValueError("limit must be between 1 and 1000 inclusive")
+
+        stmt = (
+            select(SagaModel.saga_id, SagaModel.state)
+            .where(
+                SagaModel.deadline_at.is_not(None),
+                SagaModel.deadline_at <= func.now(),
+            )
+            .order_by(SagaModel.deadline_at.asc(), SagaModel.saga_id.asc())
+            .limit(limit)
+        )
+
+        with self._session_factory() as session:
+            rows = session.execute(stmt).all()
+            return [(saga_id, _state_from_json(raw_state)) for saga_id, raw_state in rows]
 
     # -- OutboxStore --
 
