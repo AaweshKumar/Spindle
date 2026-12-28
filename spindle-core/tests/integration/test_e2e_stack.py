@@ -427,3 +427,53 @@ def test_burst(token: str) -> None:
         assert shop_data.get("applied_count") == n, f"{shop} applied_count != {n}"
         assert shop_data.get("replay_count") == 0, f"{shop} replay_count != 0"
 
+
+def _set_mock_fail_route(shop: str, enabled: bool, route: str = "forward") -> None:
+    """Configure simulated failure for a shop and route on the mock service."""
+    payload = json.dumps({"shop": shop, "enabled": enabled, "route": route}).encode("utf-8")
+    status, body = http_request(
+        f"{MOCK_URL}/admin/fail",
+        method="POST",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 200, f"POST /admin/fail failed with {status}: {body}"
+
+
+def test_shipping_forward_and_payments_undo_failure(token: str, r: redis.Redis) -> None:
+    # Verify failing shipping forward and payments undo halts saga in FAILED without undoing earlier steps
+    try:
+        _set_mock_fail_route("shipping", True, route="forward")
+        _set_mock_fail_route("payments", True, route="undo")
+        saga_id = start_saga(token)
+        final_status, _ = wait_terminal(token, saga_id)
+        assert final_status == "FAILED"
+
+        status, body = http_request(
+            f"{API_URL}/sagas/{saga_id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert status == 200 and isinstance(body, dict)
+        assert body.get("status") == "FAILED"
+        step_statuses = {s["step_id"]: s["status"] for s in body["steps"]}
+        assert step_statuses == {
+            "create-order": "SUCCEEDED",
+            "reserve-inventory": "SUCCEEDED",
+            "charge-payment": "COMPENSATING",
+            "ship-order": "FAILED",
+        }
+
+        calls = mock_calls(saga_id)
+        paths = [path for path, _, _ in calls]
+        assert "/inventory/release" not in paths
+        assert "/orders/cancel" not in paths
+        assert calls == [
+            ("/orders/create", 200, False),
+            ("/inventory/reserve", 200, False),
+            ("/payments/charge", 200, False),
+            ("/shipping/ship", 500, False),
+            ("/payments/refund", 200, False),
+        ]
+    finally:
+        http_request(f"{MOCK_URL}/admin/reset", method="POST")
+

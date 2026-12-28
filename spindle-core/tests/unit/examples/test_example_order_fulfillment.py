@@ -109,9 +109,12 @@ def get_admin_state(base_url: str) -> dict:
     return json.loads(body.decode("utf-8"))
 
 
-def set_admin_fail(base_url: str, shop: str, enabled: bool) -> dict:
+def set_admin_fail(base_url: str, shop: str, enabled: bool, route: str | None = None) -> dict:
     """Toggle failure mode for a mock shop."""
-    body = json.dumps({"shop": shop, "enabled": enabled}).encode("utf-8")
+    payload: dict = {"shop": shop, "enabled": enabled}
+    if route is not None:
+        payload["route"] = route
+    body = json.dumps(payload).encode("utf-8")
     code, resp_bytes = make_http_request(
         f"{base_url}/admin/fail",
         data=body,
@@ -169,6 +172,8 @@ def test_tapestry_configuration_structure():
         assert bool(step_def.compensation.request.url)
         assert step_def.compensation.success_check is not None
         assert step_def.compensation.success_check.ok_status_codes == frozenset({200})
+        assert step_def.compensation.success_check.body_field == "status"
+        assert step_def.compensation.success_check.body_field_value == "undone"
 
 
 def test_template_store_loading():
@@ -420,8 +425,10 @@ def test_admin_reset_restores_initial_state_and_seq_increases(monkeypatch):
             data=b'{"order_id":"r-1"}',
             headers={"Content-Type": "application/json"},
         )
+        set_admin_fail(base_url, "orders", True, route="undo")
 
         st1 = get_admin_state(base_url)
+        assert st1["fail_undo"] == ["orders"]
         calls1 = st1["calls"]
         assert len(calls1) == 3
         seqs1 = [c["seq"] for c in calls1]
@@ -432,6 +439,7 @@ def test_admin_reset_restores_initial_state_and_seq_increases(monkeypatch):
 
         st2 = get_admin_state(base_url)
         assert st2["fail"] == ["payments"]
+        assert st2["fail_undo"] == []
         assert st2["calls"] == []
         for s in mock_services.SHOPS:
             assert st2["shops"][s]["active"] == []
@@ -481,4 +489,125 @@ def test_concurrency_smoke_one_apply_19_replays(mock_server):
     state = get_admin_state(mock_server)
     assert state["shops"]["orders"]["applied_count"] == 1
     assert state["shops"]["orders"]["replay_count"] == 19
+
+
+@pytest.mark.parametrize("bad_route", ["sideways", "", None, 123, []])
+def test_admin_fail_invalid_route_returns_400(mock_server, bad_route):
+    """Invalid route values on /admin/fail are rejected with HTTP 400."""
+    body = json.dumps({"shop": "orders", "enabled": True, "route": bad_route}).encode("utf-8")
+    code, _ = make_http_request(
+        f"{mock_server}/admin/fail",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    assert code == 400
+    state = get_admin_state(mock_server)
+    assert state["fail"] == []
+    assert state["fail_undo"] == []
+
+
+@pytest.mark.parametrize(
+    "shop,step_type,step_id,undo_path,expected_status,expected_word",
+    [
+        ("orders", "CreateOrder", "create-order", "/orders/cancel", 500, "error"),
+        ("inventory", "ReserveInventory", "reserve-inventory", "/inventory/release", 500, "error"),
+        ("payments", "ChargePayment", "charge-payment", "/payments/refund", 200, "declined"),
+        ("shipping", "ShipOrder", "ship-order", "/shipping/cancel", 500, "error"),
+    ],
+)
+def test_undo_fail_matches_forward_shape_and_does_not_replay_or_undo(
+    tapestry_store,
+    mock_server,
+    shop,
+    step_type,
+    step_id,
+    undo_path,
+    expected_status,
+    expected_word,
+):
+    """Failing undo mirrors forward failure response, undoes nothing, and is not cached."""
+    saga_id = f"saga-uf-{shop}"
+    res_fwd = run_connector_step(
+        tapestry_store,
+        step_type=step_type,
+        msg_type="DispatchStep",
+        saga_id=saga_id,
+        step_id=step_id,
+        idempotency_key=f"key-{shop}-fwd",
+    )
+    assert res_fwd["type"] == "StepSucceeded"
+
+    resp = set_admin_fail(mock_server, shop, True, route="undo")
+    assert resp["fail"] == []
+    assert resp["fail_undo"] == [shop]
+    state_mid = get_admin_state(mock_server)
+    assert state_mid["fail"] == []
+    assert state_mid["fail_undo"] == [shop]
+
+    # Raw undo repeats failure for the same Idempotency-Key without caching.
+    body = json.dumps({"order_id": saga_id}).encode("utf-8")
+    for _ in range(2):
+        code, raw = make_http_request(
+            f"{mock_server}{undo_path}",
+            data=body,
+            headers={"Content-Type": "application/json", "Idempotency-Key": f"key-{shop}-undo"},
+            method="POST",
+        )
+        assert code == expected_status
+        assert json.loads(raw.decode("utf-8")) == {"status": expected_word, "order_id": saga_id}
+
+    # ConnectorConsumer treats the failing undo (including payments 200 declined) as CompensationFailed.
+    res_comp = run_connector_step(
+        tapestry_store,
+        step_type=step_type,
+        msg_type="DispatchCompensation",
+        saga_id=saga_id,
+        step_id=step_id,
+        idempotency_key=f"key-{shop}-undo",
+    )
+    assert res_comp["type"] == "CompensationFailed"
+
+    # Undo still runs without Idempotency-Key and fails identically.
+    code_nokey, raw_nokey = make_http_request(
+        f"{mock_server}{undo_path}",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    assert code_nokey == expected_status
+    assert json.loads(raw_nokey.decode("utf-8")) == {"status": expected_word, "order_id": saga_id}
+
+    state_fail = get_admin_state(mock_server)
+    assert saga_id in state_fail["shops"][shop]["active"]
+    assert state_fail["shops"][shop]["undone_count"] == 0
+    assert state_fail["shops"][shop]["replay_count"] == 0
+    undo_calls = [c for c in state_fail["calls"] if c["path"] == undo_path]
+    assert len(undo_calls) == 4
+    assert all(c["status"] == expected_status and c["replay"] is False for c in undo_calls)
+
+    # Disabling undo failure allows subsequent undo without Idempotency-Key to succeed.
+    set_admin_fail(mock_server, shop, False, route="undo")
+    code_ok, raw_ok = make_http_request(
+        f"{mock_server}{undo_path}",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    assert code_ok == 200
+    assert json.loads(raw_ok.decode("utf-8")) == {"status": "undone", "order_id": saga_id}
+
+    state_end = get_admin_state(mock_server)
+    assert saga_id not in state_end["shops"][shop]["active"]
+    assert state_end["shops"][shop]["undone_count"] == 1
+
+
+def test_admin_fail_default_route_is_forward_only(mock_server):
+    """Omitting route in /admin/fail updates fail (forward) only and leaves fail_undo empty."""
+    resp = set_admin_fail(mock_server, "shipping", True)
+    assert resp["fail"] == ["shipping"]
+    assert resp["fail_undo"] == []
+    state = get_admin_state(mock_server)
+    assert state["fail"] == ["shipping"]
+    assert state["fail_undo"] == []
 

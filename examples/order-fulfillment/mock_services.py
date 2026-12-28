@@ -52,6 +52,7 @@ class MockState:
         self.lock = threading.Lock()
         self.initial_fail_shops: set[str] = set(fail_shops)
         self.fail_shops: set[str] = set(fail_shops)
+        self.fail_undo_shops: set[str] = set()
         self.shops: dict[str, dict] = {
             shop: {
                 "active": set(),
@@ -71,8 +72,9 @@ class MockState:
         return self._seq
 
     def reset(self) -> None:
-        """Clear all active state, ticket book, and calls, restoring initial failure set."""
+        """Clear all active state, ticket book, and calls; restore forward failures and clear undo failures."""
         self.fail_shops = set(self.initial_fail_shops)
+        self.fail_undo_shops.clear()
         for shop in SHOPS:
             self.shops[shop] = {
                 "active": set(),
@@ -142,6 +144,7 @@ class MockRequestHandler(BaseHTTPRequestHandler):
             with self.state.lock:
                 data = {
                     "fail": sorted(list(self.state.fail_shops)),
+                    "fail_undo": sorted(list(self.state.fail_undo_shops)),
                     "shops": {
                         shop: {
                             "active": sorted(list(self.state.shops[shop]["active"])),
@@ -287,6 +290,24 @@ class MockRequestHandler(BaseHTTPRequestHandler):
 
         shop = UNDO_PATHS[self.path]
         with self.state.lock:
+            if shop in self.state.fail_undo_shops:
+                if shop == "payments":
+                    status_code = 200
+                    resp_body = {"status": "declined", "order_id": order_id}
+                else:
+                    status_code = 500
+                    resp_body = {"status": "error", "order_id": order_id}
+                self.state.calls.append({
+                    "seq": self.state.next_seq(),
+                    "path": self.path,
+                    "order_id": order_id,
+                    "key": key,
+                    "status": status_code,
+                    "replay": False,
+                })
+                self._send_json(status_code, resp_body)
+                return
+
             shop_data = self.state.shops[shop]
             if order_id in shop_data["active"]:
                 shop_data["active"].remove(order_id)
@@ -310,16 +331,32 @@ class MockRequestHandler(BaseHTTPRequestHandler):
 
         shop = body.get("shop")
         enabled = body.get("enabled")
+        route = body.get("route", "forward")
         if shop not in SHOPS or type(enabled) is not bool:
             self._send_json(400, {"error": "Invalid shop or enabled value"})
             return
+        if not isinstance(route, str) or route not in ("forward", "undo"):
+            self._send_json(400, {"error": "Invalid route value"})
+            return
 
         with self.state.lock:
+            target = (
+                self.state.fail_shops
+                if route == "forward"
+                else self.state.fail_undo_shops
+            )
             if enabled:
-                self.state.fail_shops.add(shop)
+                target.add(shop)
             else:
-                self.state.fail_shops.discard(shop)
-            self._send_json(200, {"status": "ok", "fail": sorted(list(self.state.fail_shops))})
+                target.discard(shop)
+            self._send_json(
+                200,
+                {
+                    "status": "ok",
+                    "fail": sorted(list(self.state.fail_shops)),
+                    "fail_undo": sorted(list(self.state.fail_undo_shops)),
+                },
+            )
 
 
 class _MockHTTPServer(ThreadingHTTPServer):
