@@ -33,3 +33,120 @@ jobs:
       # Run the test suite; service-backed tests skip when no services exist.
       - name: Run pytest
         run: uv run pytest -q -rs
+
+  stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # Check out the repository so workflow steps can build and test the stack.
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Install uv and select Python 3.14 without enabling caching.
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.19"
+          python-version: "3.14"
+          enable-cache: false
+
+      # Install locked runtime and dev dependencies into spindle-core/.venv.
+      - name: Sync dependencies
+        working-directory: spindle-core
+        run: uv sync --frozen --extra dev
+
+      # Generate .env silently, mask secrets, and export test env vars via outputs.
+      - name: Generate .env and mask secrets
+        id: env
+        run: |
+          gen_out="$(./scripts/gen-env.sh)"
+          GEN_OUT="$gen_out" python3 - <<'PY'
+          import os, pathlib, re, sys
+
+          gen_out = os.environ["GEN_OUT"]
+          user_m = re.search(r"^Admin username:\s*(.+)$", gen_out, re.M)
+          pw_m = re.search(r"^Admin password:\s*(.+)$", gen_out, re.M)
+          if not user_m or not pw_m:
+              sys.exit("Failed to parse admin credentials from scripts/gen-env.sh output")
+          admin_user = user_m.group(1).strip()
+          admin_password = pw_m.group(1).strip()
+
+          env_vals = {}
+          for line in pathlib.Path(".env").read_text(encoding="utf-8").splitlines():
+              line = line.strip()
+              if not line or line.startswith("#") or "=" not in line:
+                  continue
+              k, v = line.split("=", 1)
+              env_vals[k.strip()] = v.strip()
+
+          pg_password = env_vals["POSTGRES_PASSWORD"]
+          for secret in (admin_password, pg_password, env_vals.get("JWT_SECRET", "")):
+              if secret:
+                  if "\n" in secret or "\r" in secret:
+                      sys.exit("Unexpected newline in generated secret")
+                  print(f"::add-mask::{secret}", flush=True)
+
+          pairs = {
+              "POSTGRES_USER": env_vals.get("POSTGRES_USER", "spindle"),
+              "POSTGRES_PASSWORD": pg_password,
+              "POSTGRES_DB": env_vals.get("POSTGRES_DB", "spindle"),
+              "POSTGRES_PORT": env_vals.get("POSTGRES_PORT", "5432"),
+              "SPINDLE_E2E_USER": admin_user,
+              "SPINDLE_E2E_PASSWORD": admin_password,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              for k, v in pairs.items():
+                  if "\n" in v or "\r" in v:
+                      sys.exit(f"Unexpected newline in {k}")
+                  fh.write(f"{k}={v}\n")
+          PY
+
+      # Build and start core and order-fulfillment compose services.
+      - name: Start compose stack
+        run: docker compose -f docker-compose.yml -f examples/order-fulfillment/docker-compose.override.yml up --build -d
+
+      # Poll API and mock-service /health endpoints within a bounded 120s window.
+      - name: Wait for stack health
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fs --max-time 5 http://127.0.0.1:8000/health >/dev/null && curl -fs --max-time 5 http://127.0.0.1:9000/health >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Timed out waiting for /health" >&2
+          exit 1
+
+      # Run the full suite against the stack and fail if any test is skipped.
+      - name: Run full pytest suite
+        working-directory: spindle-core
+        env:
+          POSTGRES_USER: ${{ steps.env.outputs.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ steps.env.outputs.POSTGRES_PASSWORD }}
+          POSTGRES_DB: ${{ steps.env.outputs.POSTGRES_DB }}
+          POSTGRES_PORT: ${{ steps.env.outputs.POSTGRES_PORT }}
+          SPINDLE_E2E_USER: ${{ steps.env.outputs.SPINDLE_E2E_USER }}
+          SPINDLE_E2E_PASSWORD: ${{ steps.env.outputs.SPINDLE_E2E_PASSWORD }}
+        run: |
+          uv run pytest -q -rs --junitxml="$RUNNER_TEMP/junit.xml"
+          python3 - "$RUNNER_TEMP/junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse(sys.argv[1]).getroot()
+          skipped = len(root.findall(".//skipped"))
+          if skipped:
+              sys.exit(f"FAIL: {skipped} test(s) were skipped")
+          PY
+
+      # Print container status and logs only when the job fails.
+      - name: Print compose status and logs
+        if: failure()
+        run: |
+          test -f .env || exit 0
+          docker compose -f docker-compose.yml -f examples/order-fulfillment/docker-compose.override.yml ps || true
+          docker compose -f docker-compose.yml -f examples/order-fulfillment/docker-compose.override.yml logs --no-color || true
