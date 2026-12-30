@@ -1,0 +1,35 @@
+name: CI
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: spindle-core
+    steps:
+      # Check out the repository so workflow steps can read spindle-core/.
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Install uv and select Python 3.14 without enabling caching.
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.19"
+          python-version: "3.14"
+          enable-cache: false
+
+      # Install locked runtime and dev dependencies into spindle-core/.venv.
+      - name: Sync dependencies
+        run: uv sync --frozen --extra dev
+
+      # Run the test suite; service-backed tests skip when no services exist.
+      - name: Run pytest
+        run: uv run pytest -q -rs
