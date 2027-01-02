@@ -277,6 +277,8 @@ def test_inventory_500(token: str, r: redis.Redis) -> None:
     expected = [
         ("/orders/create", 200, False),
         ("/inventory/reserve", 500, False),
+        ("/inventory/reserve", 500, False),
+        ("/inventory/reserve", 500, False),
         ("/orders/cancel", 200, False),
     ]
     assert mock_calls(saga_id) == expected
@@ -293,6 +295,8 @@ def test_shipping_failure(token: str, r: redis.Redis) -> None:
         ("/inventory/reserve", 200, False),
         ("/payments/charge", 200, False),
         ("/shipping/ship", 500, False),
+        ("/shipping/ship", 500, False),
+        ("/shipping/ship", 500, False),
         ("/payments/refund", 200, False),
         ("/inventory/release", 200, False),
         ("/orders/cancel", 200, False),
@@ -306,7 +310,11 @@ def test_first_step_failure(token: str, r: redis.Redis) -> None:
     saga_id = start_saga(token)
     final_status, _ = wait_terminal(token, saga_id)
     assert final_status == "COMPENSATED"
-    expected = [("/orders/create", 500, False)]
+    expected = [
+        ("/orders/create", 500, False),
+        ("/orders/create", 500, False),
+        ("/orders/create", 500, False),
+    ]
     assert mock_calls(saga_id) == expected
 
 
@@ -471,6 +479,8 @@ def test_shipping_forward_and_payments_undo_failure(token: str, r: redis.Redis) 
             ("/orders/create", 200, False),
             ("/inventory/reserve", 200, False),
             ("/payments/charge", 200, False),
+            ("/shipping/ship", 500, False),
+            ("/shipping/ship", 500, False),
             ("/shipping/ship", 500, False),
             ("/payments/refund", 200, False),
         ]

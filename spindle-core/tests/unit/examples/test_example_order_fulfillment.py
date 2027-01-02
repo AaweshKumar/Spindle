@@ -74,6 +74,7 @@ def run_connector_step(
         tapestry=store,
         step_type=step_type,
         consumer_name="t",
+        sleep=lambda _: None,
     )
     fields = {
         "type": msg_type,
@@ -508,12 +509,12 @@ def test_admin_fail_invalid_route_returns_400(mock_server, bad_route):
 
 
 @pytest.mark.parametrize(
-    "shop,step_type,step_id,undo_path,expected_status,expected_word",
+    "shop,step_type,step_id,undo_path,expected_status,expected_word,expected_undo_calls",
     [
-        ("orders", "CreateOrder", "create-order", "/orders/cancel", 500, "error"),
-        ("inventory", "ReserveInventory", "reserve-inventory", "/inventory/release", 500, "error"),
-        ("payments", "ChargePayment", "charge-payment", "/payments/refund", 200, "declined"),
-        ("shipping", "ShipOrder", "ship-order", "/shipping/cancel", 500, "error"),
+        ("orders", "CreateOrder", "create-order", "/orders/cancel", 500, "error", 6),
+        ("inventory", "ReserveInventory", "reserve-inventory", "/inventory/release", 500, "error", 6),
+        ("payments", "ChargePayment", "charge-payment", "/payments/refund", 200, "declined", 4),
+        ("shipping", "ShipOrder", "ship-order", "/shipping/cancel", 500, "error", 6),
     ],
 )
 def test_undo_fail_matches_forward_shape_and_does_not_replay_or_undo(
@@ -525,6 +526,7 @@ def test_undo_fail_matches_forward_shape_and_does_not_replay_or_undo(
     undo_path,
     expected_status,
     expected_word,
+    expected_undo_calls,
 ):
     """Failing undo mirrors forward failure response, undoes nothing, and is not cached."""
     saga_id = f"saga-uf-{shop}"
@@ -583,7 +585,7 @@ def test_undo_fail_matches_forward_shape_and_does_not_replay_or_undo(
     assert state_fail["shops"][shop]["undone_count"] == 0
     assert state_fail["shops"][shop]["replay_count"] == 0
     undo_calls = [c for c in state_fail["calls"] if c["path"] == undo_path]
-    assert len(undo_calls) == 4
+    assert len(undo_calls) == expected_undo_calls
     assert all(c["status"] == expected_status and c["replay"] is False for c in undo_calls)
 
     # Disabling undo failure allows subsequent undo without Idempotency-Key to succeed.

@@ -15,10 +15,19 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
+from collections.abc import Callable
 
 import redis
 
-from spindle_core.callspec.retry import CLAIM_IDLE_MS, CONNECTOR_MAX_DELIVERIES
+from spindle_core.callspec.retry import (
+    CLAIM_IDLE_MS,
+    CONNECTOR_MAX_DELIVERIES,
+    MAX_STEP_BUDGET_SECONDS,
+    RetryPolicy,
+    is_retryable_exception,
+    is_retryable_status,
+)
 from spindle_core.streams.consumer import consume_loop, ensure_group
 from spindle_core.streams.keys import (
     DEAD_WORK_STREAM_PREFIX,
@@ -26,8 +35,9 @@ from spindle_core.streams.keys import (
     WORK_STREAM_PREFIX,
 )
 from spindle_core.tapestry.loader import TapestryStore
+from spindle_core.tapestry.models import RequestConfig, SuccessCheck
 
-from .caller import HttpClient, UrllibHttpClient, call_endpoint, is_success
+from .caller import HttpClient, HttpResponse, UrllibHttpClient, call_endpoint, is_success
 from .outcomes import OutcomeTracker
 
 logger = logging.getLogger(__name__)
@@ -41,6 +51,8 @@ WORK_GROUP_NAME = "spindle-connectors"
 
 # RESULTS_STREAM_KEY is sourced from streams/keys.py and imported above;
 # it remains importable from this module for back-compat.
+
+_DEFAULT_RETRY_POLICY = RetryPolicy()
 
 # -------------------------------------------------------------------------
 
@@ -69,6 +81,8 @@ class ConnectorConsumer:
         tracker: OutcomeTracker | None = None,
         http_client: HttpClient | None = None,
         stop: threading.Event | None = None,
+        sleep: Callable[[float], None] | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._r = redis_client
         self._tapestry = tapestry
@@ -78,6 +92,8 @@ class ConnectorConsumer:
         self._http = http_client if http_client is not None else UrllibHttpClient()
         self._stream = f"{WORK_STREAM_PREFIX}{step_type}"
         self._stop = stop
+        self._sleep = sleep if sleep is not None else time.sleep
+        self._clock = clock if clock is not None else time.monotonic
 
     # -- public API --
 
@@ -127,6 +143,68 @@ class ConnectorConsumer:
                 message_id,
             )
 
+    def _call_with_retry(
+        self,
+        config: RequestConfig,
+        success_check: SuccessCheck,
+        saga_id: str,
+        step_id: str,
+        fields: dict[str, str],
+        *,
+        operation: str,
+    ) -> tuple[HttpResponse | None, bool, Exception | None]:
+        """Call *config* with bounded retry using RetryPolicy defaults.
+
+        Returns ``(response, succeeded, exc)``. At most one of *response* or
+        *exc* is non-None.
+        """
+        policy = _DEFAULT_RETRY_POLICY
+        start = self._clock()
+        for attempt in range(1, policy.max_attempts + 1):
+            try:
+                response = call_endpoint(config, fields, self._http)
+            except Exception as exc:
+                if attempt >= policy.max_attempts or not is_retryable_exception(exc):
+                    return None, False, exc
+                delay = policy.delay_before_retry(attempt)
+                elapsed = self._clock() - start
+                if not (elapsed + delay + config.timeout_seconds <= MAX_STEP_BUDGET_SECONDS):
+                    return None, False, exc
+                logger.warning(
+                    "retrying %s: saga_id=%s step_id=%s attempt=%d exception=%s",
+                    operation,
+                    saga_id,
+                    step_id,
+                    attempt,
+                    type(exc).__name__,
+                )
+                self._sleep(delay)
+                continue
+
+            if is_success(response, success_check):
+                return response, True, None
+
+            if attempt >= policy.max_attempts or not is_retryable_status(
+                response.status_code
+            ):
+                return response, False, None
+
+            delay = policy.delay_before_retry(attempt)
+            elapsed = self._clock() - start
+            if not (elapsed + delay + config.timeout_seconds <= MAX_STEP_BUDGET_SECONDS):
+                return response, False, None
+            logger.warning(
+                "retrying %s: saga_id=%s step_id=%s attempt=%d status=%d",
+                operation,
+                saga_id,
+                step_id,
+                attempt,
+                response.status_code,
+            )
+            self._sleep(delay)
+
+        raise AssertionError("unreachable: retry loop exited without returning")
+
     # -- execute path --
 
     def _handle_dispatch_step(
@@ -140,18 +218,28 @@ class ConnectorConsumer:
             self._tracker.record_failure(self._step_type)
             return
 
-        try:
-            response = call_endpoint(config.execute, fields, self._http)
-        except Exception as exc:
+        response, succeeded, exc = self._call_with_retry(
+            config.execute,
+            config.execute_success_check,
+            saga_id,
+            step_id,
+            fields,
+            operation="step",
+        )
+        if exc is not None:
             reason = f"HTTP call raised: {exc}"
-            logger.exception(
-                "execute HTTP call failed: saga=%s step=%s", saga_id, step_id
+            logger.error(
+                "execute HTTP call failed: saga=%s step=%s",
+                saga_id,
+                step_id,
+                exc_info=exc,
             )
             self._publish_result("StepFailed", saga_id, step_id, reason=reason)
             self._tracker.record_failure(self._step_type)
             return
 
-        if is_success(response, config.execute_success_check):
+        assert response is not None
+        if succeeded:
             logger.info("step succeeded: saga=%s step=%s", saga_id, step_id)
             self._publish_result("StepSucceeded", saga_id, step_id)
             self._tracker.record_success(self._step_type)
@@ -211,19 +299,29 @@ class ConnectorConsumer:
         )
         success_check = comp.success_check or config.execute_success_check
 
-        try:
-            response = call_endpoint(comp.request, fields, self._http)
-        except Exception as exc:
+        response, succeeded, exc = self._call_with_retry(
+            comp.request,
+            success_check,
+            saga_id,
+            step_id,
+            fields,
+            operation="compensation",
+        )
+        if exc is not None:
             reason = f"compensation HTTP call raised: {exc}"
-            logger.exception(
-                "compensation HTTP call failed: saga=%s step=%s", saga_id, step_id
+            logger.error(
+                "compensation HTTP call failed: saga=%s step=%s",
+                saga_id,
+                step_id,
+                exc_info=exc,
             )
             self._publish_result(
                 "CompensationFailed", saga_id, step_id, reason=reason
             )
             return
 
-        if is_success(response, success_check):
+        assert response is not None
+        if succeeded:
             logger.info(
                 "compensation succeeded: saga=%s step=%s", saga_id, step_id
             )

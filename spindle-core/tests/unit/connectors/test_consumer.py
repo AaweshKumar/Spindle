@@ -72,6 +72,8 @@ def _make_consumer(
         step_type=STEP_TYPE,
         consumer_name="test-consumer",
         http_client=http,
+        sleep=lambda _: None,
+        clock=lambda: 0.0,
     )
     return consumer, r, http
 
