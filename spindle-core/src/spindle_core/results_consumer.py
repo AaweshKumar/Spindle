@@ -65,6 +65,7 @@ def run(
         group=RESULTS_GROUP_NAME,
         stop=stop,
         dead_letter_stream=DEAD_RESULTS_STREAM_KEY,
+        max_deliveries=100,
     )
 
 

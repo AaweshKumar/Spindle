@@ -197,6 +197,7 @@ class TestConnectorConsumerIdempotencyIntegration:
 
     def _make_consumer(self) -> tuple[ConnectorConsumer, MagicMock, MagicMock]:
         r = MagicMock()
+        r.exists.return_value = 0
         step_config = StepConfig(
             step_type=self.STEP_TYPE,
             execute=RequestConfig(url="http://svc/reserve"),

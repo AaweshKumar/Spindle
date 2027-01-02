@@ -36,6 +36,7 @@ from spindle_core.orchestrator.publisher import OutboxRelay
 from spindle_core.orchestrator.runner import Runner
 from spindle_core.persistence.database import create_db_engine, make_session_factory
 from spindle_core.persistence.repositories import PgSagaRepository
+from spindle_core.streams.keys import CANCEL_MARKER_TTL_SECONDS, cancel_marker_key
 from spindle_core.streams.producer import RedisCommandBus
 from spindle_core.streams.router import CommandRouter
 from spindle_core.sweeper import Sweeper
@@ -231,11 +232,19 @@ def make_lifespan(settings: Settings) -> Callable[[FastAPI], AsyncGenerator[None
 
             # 8. Deadline sweeper in a daemon thread.
             # Reuses relay_repo so STEP_TIMEOUT_SECONDS matches across API writes and sweeps.
+            def _cancel_step(saga_id: str, step_id: str) -> None:
+                redis_client.set(
+                    cancel_marker_key(saga_id, step_id),
+                    "1",
+                    ex=CANCEL_MARKER_TTL_SECONDS,
+                )
+
             sweeper_runner = Runner(relay_repo)
             sweeper = Sweeper(
                 relay_repo,
                 sweeper_runner,
                 interval_seconds=settings.SWEEP_INTERVAL_SECONDS,
+                cancel_step=_cancel_step,
             )
             sweeper_thread = threading.Thread(
                 target=_run_sweeper_supervised,

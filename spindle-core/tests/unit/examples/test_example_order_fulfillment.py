@@ -69,6 +69,7 @@ def run_connector_step(
 ) -> dict[str, str]:
     """Execute a step through real ConnectorConsumer and return published result."""
     redis_mock = MagicMock()
+    redis_mock.exists.return_value = 0
     consumer = ConnectorConsumer(
         redis_client=redis_mock,
         tapestry=store,

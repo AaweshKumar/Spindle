@@ -24,6 +24,7 @@ from spindle_core.engine import (
     StepStatus,
 )
 from spindle_core.orchestrator import ConcurrencyConflict, UnknownSaga
+from spindle_core.streams.keys import CANCEL_MARKER_TTL_SECONDS, cancel_marker_key
 from spindle_core.sweeper import Sweeper
 
 
@@ -297,5 +298,98 @@ def test_lifespan_wires_sweeper_interval_and_stops_thread() -> None:
             assert not t.is_alive()
             assert mock_repo_cls.call_args.kwargs["step_timeout_seconds"] == 120
             assert mock_sweeper_cls.call_args.kwargs["interval_seconds"] == 12
+            cancel_step = mock_sweeper_cls.call_args.kwargs["cancel_step"]
+            cancel_step("s-1", "step-2")
+            fake_redis.set.assert_called_once_with(
+                cancel_marker_key("s-1", "step-2"),
+                "1",
+                ex=CANCEL_MARKER_TTL_SECONDS,
+            )
 
     asyncio.run(_run())
+
+
+def test_cancel_marker_key_and_ttl_constant() -> None:
+    assert CANCEL_MARKER_TTL_SECONDS == 7 * 24 * 60 * 60
+    assert cancel_marker_key("s-1", "step-2") == "spindle:cancel:s-1:step-2"
+
+
+def test_sweep_once_calls_cancel_before_handle_event_for_step_failed() -> None:
+    state = SagaState(
+        "s-fwd",
+        SagaStatus.RUNNING,
+        (
+            StepState("step-1", "Charge", StepStatus.SUCCEEDED),
+            StepState("step-2", "Ship", StepStatus.DISPATCHED),
+        ),
+    )
+    order: list[tuple] = []
+
+    def _cancel(saga_id: str, step_id: str) -> None:
+        order.append(("cancel", saga_id, step_id))
+
+    class _RecordingRunner:
+        def handle_event(self, saga_id: str, event: object) -> None:
+            order.append(("handle_event", saga_id, event))
+
+    repo = _FakeExpiredRepo([("s-fwd", state)])
+    sweeper = Sweeper(repo, _RecordingRunner(), cancel_step=_cancel)
+
+    handled = sweeper.sweep_once()
+
+    assert handled == 1
+    assert len(order) == 2
+    assert order[0] == ("cancel", "s-fwd", "step-2")
+    assert order[1][0] == "handle_event"
+    assert order[1][1] == "s-fwd"
+    assert isinstance(order[1][2], StepFailed)
+
+
+def test_sweep_once_does_not_call_cancel_for_compensation_failed() -> None:
+    state = SagaState(
+        "s-comp",
+        SagaStatus.COMPENSATING,
+        (
+            StepState("step-1", "Charge", StepStatus.COMPENSATING),
+            StepState("step-2", "Ship", StepStatus.FAILED),
+        ),
+    )
+    cancel_calls: list[tuple[str, str]] = []
+    repo = _FakeExpiredRepo([("s-comp", state)])
+    runner = _FakeRunner()
+    sweeper = Sweeper(repo, runner, cancel_step=lambda sid, stid: cancel_calls.append((sid, stid)))
+
+    handled = sweeper.sweep_once()
+
+    assert handled == 1
+    assert cancel_calls == []
+    assert len(runner.events) == 1
+    assert isinstance(runner.events[0][1], CompensationFailed)
+
+
+def test_sweep_once_cancel_error_skips_saga_and_continues_batch(caplog) -> None:
+    def _disp(sid: str) -> tuple[str, SagaState]:
+        return (
+            sid,
+            SagaState(sid, SagaStatus.RUNNING, (StepState("s1", "T", StepStatus.DISPATCHED),)),
+        )
+
+    cancel_calls: list[tuple[str, str]] = []
+
+    def _cancel(saga_id: str, step_id: str) -> None:
+        cancel_calls.append((saga_id, step_id))
+        if saga_id == "s-fail":
+            raise RuntimeError("redis down")
+
+    repo = _FakeExpiredRepo([_disp("s-fail"), _disp("s-ok")])
+    runner = _FakeRunner()
+    sweeper = Sweeper(repo, runner, cancel_step=_cancel)
+
+    with caplog.at_level(logging.ERROR, logger="spindle_core.sweeper"):
+        handled = sweeper.sweep_once()
+
+    assert handled == 1
+    assert cancel_calls == [("s-fail", "s1"), ("s-ok", "s1")]
+    assert [sid for sid, _ in runner.events] == ["s-ok"]
+    assert "s-fail" in caplog.text
+    assert "redis down" in caplog.text

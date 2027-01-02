@@ -72,6 +72,7 @@ def _make_consumer(
         ),
     )
     r = MagicMock()
+    r.exists.return_value = 0
     http = MagicMock()
     if side_effect is not None:
         http.request.side_effect = side_effect

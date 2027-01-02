@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
+from collections.abc import Callable
 from typing import Protocol
 
 from spindle_core.engine import (
@@ -58,6 +59,7 @@ class Sweeper:
         repo: ExpiredSagaStore,
         runner: Runner,
         interval_seconds: float = 5,
+        cancel_step: Callable[[str, str], None] | None = None,
     ) -> None:
         if (
             isinstance(interval_seconds, bool)
@@ -68,6 +70,7 @@ class Sweeper:
         self._repo = repo
         self._runner = runner
         self._interval_seconds = interval_seconds
+        self._cancel_step = cancel_step
 
     def sweep_once(self) -> int:
         """Process up to 100 expired sagas; return count handled without error.
@@ -90,6 +93,17 @@ class Sweeper:
                 continue
 
             kind = type(event).__name__
+            if isinstance(event, StepFailed) and self._cancel_step is not None:
+                try:
+                    self._cancel_step(saga_id, event.step_id)
+                except Exception:
+                    logger.exception(
+                        "sweeper failed to write cancel marker: saga_id=%s step_id=%s",
+                        saga_id,
+                        event.step_id,
+                    )
+                    continue
+
             try:
                 self._runner.handle_event(saga_id, event)
             except (InvalidTransition, UnknownSaga, ConcurrencyConflict) as exc:

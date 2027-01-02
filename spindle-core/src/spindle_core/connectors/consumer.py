@@ -33,6 +33,7 @@ from spindle_core.streams.keys import (
     DEAD_WORK_STREAM_PREFIX,
     RESULTS_STREAM_KEY,
     WORK_STREAM_PREFIX,
+    cancel_marker_key,
 )
 from spindle_core.tapestry.loader import TapestryStore
 from spindle_core.tapestry.models import RequestConfig, SuccessCheck
@@ -143,6 +144,21 @@ class ConnectorConsumer:
                 message_id,
             )
 
+    def _is_step_cancelled(self, saga_id: str, step_id: str, *, attempt: int) -> bool:
+        """Return True iff a cancel marker exists for this forward step.
+
+        Redis errors propagate so consume_loop leaves the message pending.
+        """
+        if self._r.exists(cancel_marker_key(saga_id, step_id)):
+            logger.warning(
+                "skipping cancelled step: saga_id=%s step_id=%s attempt=%d",
+                saga_id,
+                step_id,
+                attempt,
+            )
+            return True
+        return False
+
     def _call_with_retry(
         self,
         config: RequestConfig,
@@ -152,24 +168,31 @@ class ConnectorConsumer:
         fields: dict[str, str],
         *,
         operation: str,
-    ) -> tuple[HttpResponse | None, bool, Exception | None]:
+        check_cancelled: bool = False,
+    ) -> tuple[HttpResponse | None, bool, Exception | None, bool]:
         """Call *config* with bounded retry using RetryPolicy defaults.
 
-        Returns ``(response, succeeded, exc)``. At most one of *response* or
-        *exc* is non-None.
+        Returns ``(response, succeeded, exc, cancelled)``. At most one of
+        *response* or *exc* is non-None; when *cancelled* is True both are None.
         """
         policy = _DEFAULT_RETRY_POLICY
         start = self._clock()
         for attempt in range(1, policy.max_attempts + 1):
+            if (
+                check_cancelled
+                and attempt > 1
+                and self._is_step_cancelled(saga_id, step_id, attempt=attempt)
+            ):
+                return None, False, None, True
             try:
                 response = call_endpoint(config, fields, self._http)
             except Exception as exc:
                 if attempt >= policy.max_attempts or not is_retryable_exception(exc):
-                    return None, False, exc
+                    return None, False, exc, False
                 delay = policy.delay_before_retry(attempt)
                 elapsed = self._clock() - start
                 if not (elapsed + delay + config.timeout_seconds <= MAX_STEP_BUDGET_SECONDS):
-                    return None, False, exc
+                    return None, False, exc, False
                 logger.warning(
                     "retrying %s: saga_id=%s step_id=%s attempt=%d exception=%s",
                     operation,
@@ -182,17 +205,17 @@ class ConnectorConsumer:
                 continue
 
             if is_success(response, success_check):
-                return response, True, None
+                return response, True, None, False
 
             if attempt >= policy.max_attempts or not is_retryable_status(
                 response.status_code
             ):
-                return response, False, None
+                return response, False, None, False
 
             delay = policy.delay_before_retry(attempt)
             elapsed = self._clock() - start
             if not (elapsed + delay + config.timeout_seconds <= MAX_STEP_BUDGET_SECONDS):
-                return response, False, None
+                return response, False, None, False
             logger.warning(
                 "retrying %s: saga_id=%s step_id=%s attempt=%d status=%d",
                 operation,
@@ -210,6 +233,9 @@ class ConnectorConsumer:
     def _handle_dispatch_step(
         self, saga_id: str, step_id: str, fields: dict[str, str]
     ) -> None:
+        if self._is_step_cancelled(saga_id, step_id, attempt=1):
+            return
+
         config = self._tapestry.get(self._step_type)
         if config is None:
             reason = f"no Tapestry config registered for step_type={self._step_type!r}"
@@ -218,14 +244,17 @@ class ConnectorConsumer:
             self._tracker.record_failure(self._step_type)
             return
 
-        response, succeeded, exc = self._call_with_retry(
+        response, succeeded, exc, cancelled = self._call_with_retry(
             config.execute,
             config.execute_success_check,
             saga_id,
             step_id,
             fields,
             operation="step",
+            check_cancelled=True,
         )
+        if cancelled:
+            return
         if exc is not None:
             reason = f"HTTP call raised: {exc}"
             logger.error(
@@ -299,7 +328,7 @@ class ConnectorConsumer:
         )
         success_check = comp.success_check or config.execute_success_check
 
-        response, succeeded, exc = self._call_with_retry(
+        response, succeeded, exc, _cancelled = self._call_with_retry(
             comp.request,
             success_check,
             saga_id,

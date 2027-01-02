@@ -4,15 +4,22 @@ Both Redis and the HTTP client are mocked — no live services required.
 """
 
 import json
-from unittest.mock import ANY, MagicMock
+import logging
+import threading
+from unittest.mock import ANY, MagicMock, call
 
 import pytest
+import redis
 
 from spindle_core.connectors.caller import HttpResponse
 from spindle_core.connectors.consumer import (
     RESULTS_STREAM_KEY,
+    WORK_GROUP_NAME,
+    WORK_STREAM_PREFIX,
     ConnectorConsumer,
 )
+from spindle_core.streams.consumer import consume_loop
+from spindle_core.streams.keys import cancel_marker_key
 from spindle_core.tapestry.loader import TapestryStore
 from spindle_core.tapestry.models import (
     CompensationConfig,
@@ -56,6 +63,7 @@ def _make_consumer(
     empty_store: bool = False,
 ) -> tuple[ConnectorConsumer, MagicMock, MagicMock]:
     r = MagicMock()
+    r.exists.return_value = 0
     if empty_store:
         store = TapestryStore([])
     else:
@@ -300,3 +308,189 @@ def test_outcome_tracker_accumulates_across_messages():
     snap = consumer._tracker.snapshot(STEP_TYPE)
     assert snap.success_count == 2
     assert snap.failure_count == 1
+
+
+# ================================================================
+# Cancel marker handling
+# ================================================================
+
+def test_step_cancelled_before_attempt_1_skips_http_and_result_and_logs_warning(
+    caplog: pytest.LogCaptureFixture,
+):
+    consumer, r, http = _make_consumer()
+    r.exists.return_value = 1
+
+    with caplog.at_level(logging.WARNING, logger="spindle_core.connectors.consumer"):
+        consumer.handle_once("msg-1", DISPATCH_STEP)
+
+    r.exists.assert_called_once_with(cancel_marker_key("saga-1", "reserve"))
+    http.request.assert_not_called()
+    r.xadd.assert_not_called()
+    assert consumer._tracker.snapshot(STEP_TYPE).total == 0
+    assert any(
+        rec.levelno == logging.WARNING
+        and "saga-1" in rec.getMessage()
+        and "reserve" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_step_cancelled_before_attempt_1_with_missing_config_skips_result(
+    caplog: pytest.LogCaptureFixture,
+):
+    consumer, r, http = _make_consumer(empty_store=True)
+    r.exists.return_value = 1
+
+    with caplog.at_level(logging.WARNING, logger="spindle_core.connectors.consumer"):
+        consumer.handle_once("msg-1", DISPATCH_STEP)
+
+    r.exists.assert_called_once_with(cancel_marker_key("saga-1", "reserve"))
+    http.request.assert_not_called()
+    r.xadd.assert_not_called()
+    assert consumer._tracker.snapshot(STEP_TYPE).total == 0
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+
+
+def test_step_cancelled_before_retry_attempt_2_stops_without_result(
+    caplog: pytest.LogCaptureFixture,
+):
+    consumer, r, http = _make_consumer(
+        http_response=HttpResponse(status_code=503, body=b"temporary")
+    )
+    r.exists.side_effect = [0, 1]
+
+    with caplog.at_level(logging.WARNING, logger="spindle_core.connectors.consumer"):
+        consumer.handle_once("msg-1", DISPATCH_STEP)
+
+    expected_key = cancel_marker_key("saga-1", "reserve")
+    assert r.exists.call_args_list == [call(expected_key), call(expected_key)]
+    assert http.request.call_count == 1
+    r.xadd.assert_not_called()
+    assert consumer._tracker.snapshot(STEP_TYPE).total == 0
+    assert any(
+        rec.levelno == logging.WARNING
+        and "skipping cancelled step" in rec.getMessage()
+        and "attempt=2" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_step_cancelled_before_retry_attempt_3_stops_without_result(
+    caplog: pytest.LogCaptureFixture,
+):
+    consumer, r, http = _make_consumer(
+        http_response=HttpResponse(status_code=503, body=b"temporary")
+    )
+    r.exists.side_effect = [0, 0, 1]
+
+    with caplog.at_level(logging.WARNING, logger="spindle_core.connectors.consumer"):
+        consumer.handle_once("msg-1", DISPATCH_STEP)
+
+    expected_key = cancel_marker_key("saga-1", "reserve")
+    assert r.exists.call_args_list == [call(expected_key)] * 3
+    assert http.request.call_count == 2
+    r.xadd.assert_not_called()
+    assert consumer._tracker.snapshot(STEP_TYPE).total == 0
+    assert any(
+        rec.levelno == logging.WARNING
+        and "skipping cancelled step" in rec.getMessage()
+        and "attempt=3" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_step_cancel_check_redis_error_on_attempt_1_propagates():
+    consumer, r, http = _make_consumer()
+    r.exists.side_effect = redis.ConnectionError("redis down")
+
+    with pytest.raises(redis.ConnectionError):
+        consumer.handle_once("msg-1", DISPATCH_STEP)
+
+    http.request.assert_not_called()
+    r.xadd.assert_not_called()
+    assert consumer._tracker.snapshot(STEP_TYPE).total == 0
+
+
+def test_step_cancel_check_redis_error_on_retry_attempt_2_propagates():
+    consumer, r, http = _make_consumer(
+        http_response=HttpResponse(status_code=503, body=b"temporary")
+    )
+    r.exists.side_effect = [0, redis.ConnectionError("redis down")]
+
+    with pytest.raises(redis.ConnectionError):
+        consumer.handle_once("msg-1", DISPATCH_STEP)
+
+    assert http.request.call_count == 1
+    r.xadd.assert_not_called()
+    assert consumer._tracker.snapshot(STEP_TYPE).total == 0
+
+
+def test_consume_loop_acks_cancelled_step_without_http_or_result():
+    consumer, r, http = _make_consumer()
+    r.exists.return_value = 1
+    stop = threading.Event()
+    stream = f"{WORK_STREAM_PREFIX}{STEP_TYPE}"
+
+    def _xreadgroup(*args, **kwargs):
+        stop.set()
+        return [(stream, [("1-0", DISPATCH_STEP)])]
+
+    r.xreadgroup.side_effect = _xreadgroup
+    r.xpending_range.return_value = []
+
+    consume_loop(
+        r,
+        "test-consumer",
+        consumer._handle_message,
+        stream=stream,
+        group=WORK_GROUP_NAME,
+        stop=stop,
+        dead_letter_stream=f"spindle:dead:work:{STEP_TYPE}",
+    )
+
+    http.request.assert_not_called()
+    r.xadd.assert_not_called()
+    r.xack.assert_called_once_with(stream, WORK_GROUP_NAME, "1-0")
+
+
+def test_consume_loop_leaves_pending_when_cancel_check_raises_redis_error():
+    consumer, r, http = _make_consumer()
+    r.exists.side_effect = redis.ConnectionError("redis down")
+    stop = threading.Event()
+    stream = f"{WORK_STREAM_PREFIX}{STEP_TYPE}"
+
+    def _xreadgroup(*args, **kwargs):
+        stop.set()
+        return [(stream, [("1-0", DISPATCH_STEP)])]
+
+    r.xreadgroup.side_effect = _xreadgroup
+    r.xpending_range.return_value = []
+
+    consume_loop(
+        r,
+        "test-consumer",
+        consumer._handle_message,
+        stream=stream,
+        group=WORK_GROUP_NAME,
+        stop=stop,
+        dead_letter_stream=f"spindle:dead:work:{STEP_TYPE}",
+    )
+
+    http.request.assert_not_called()
+    r.xadd.assert_not_called()
+    r.xack.assert_not_called()
+
+
+def test_compensation_never_checks_cancel_marker_even_across_retries():
+    consumer, r, http = _make_consumer()
+    r.exists.return_value = 1
+    http.request.side_effect = [
+        HttpResponse(status_code=503, body=b"temporary"),
+        HttpResponse(status_code=200, body=b"{}"),
+    ]
+
+    consumer.handle_once("msg-1", DISPATCH_COMP)
+
+    r.exists.assert_not_called()
+    assert http.request.call_count == 2
+    assert _result_fields(r)["type"] == "CompensationSucceeded"

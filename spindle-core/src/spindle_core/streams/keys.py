@@ -22,3 +22,13 @@ DEAD_WORK_STREAM_PREFIX = "spindle:dead:work:"
 ROUTER_GROUP_NAME = "spindle-router"
 # Consumer group for the results consumer (orchestrator side).
 RESULTS_GROUP_NAME = "spindle-orchestrator"
+
+# Cancel markers written by the deadline sweeper for timed-out forward steps.
+# Connectors check this key before every DispatchStep HTTP attempt.
+CANCEL_MARKER_PREFIX = "spindle:cancel:"
+CANCEL_MARKER_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
+
+
+def cancel_marker_key(saga_id: str, step_id: str) -> str:
+    """Return the Redis key for a timed-out forward step's cancel marker."""
+    return f"{CANCEL_MARKER_PREFIX}{saga_id}:{step_id}"
